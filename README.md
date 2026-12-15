@@ -41,6 +41,7 @@ See [docs/architecture.md](docs/architecture.md) for the design background, secu
 | `kube-pep` | Reference egress PEP supporting mTLS HTTP/2 `CONNECT`, RFC 9298 `connect-udp`, RFC 8484 DoH, anti-SSRF IP checks, and JSONL audit logs. |
 | `kube-inbound` | Reference stateless inbound gateway that watches `ResourceClaim.status` and forwards external HTTP requests to IP-less sandboxes over mTLS `CONNECT`. |
 | `kube-tun2connect` | Standalone TUN-to-CONNECT launcher for zero-NIC microVMs (`AF_VSOCK`). |
+| `kube-tun2connect-rs` | Zero-dependency Rust implementation of `kube-tun2connect` (same CLI and wire protocol: HTTP/1.1 & HTTP/2 `CONNECT`, `connect-udp`, DoH, and inbound `CONNECT`). |
 
 ## Quick start
 
@@ -131,13 +132,16 @@ spec:
 ## Build and test
 
 ```bash
-make build                                # Build all five kube-* binaries
+make build                                # Build all five Go kube-* binaries
+make build-rust                           # Build Rust kube-tun2connect-rs (release)
 make test                                 # Unit and Linux netns integration tests (-race)
+make test-rust                            # Rust fmt, clippy, unit tests, and kube-pep interop
 make vet                                  # go vet and formatting checks
 USE_CLOUD_PROVIDER_KIND=true ./test/smoke.sh  # kind v1.36 runc E2E (Synthetic + DoH + inbound)
 make test-envoy                           # Envoy v1.36 PEP + inbound E2E
 make test-gvisor                          # kind v1.36 gVisor (runsc) E2E
 make test-microvm                         # KVM microVM E2E (QEMU TAP + Firecracker vsock)
+make test-microvm-rust                    # Firecracker AF_VSOCK E2E with kube-tun2connect-rs
 ```
 
 Earlier standalone prototypes outside Kubernetes remain in git history at commit [`11d845b`](https://github.com/aojea/agents.net/tree/11d845b).

@@ -41,5 +41,8 @@ jobs:
           path: ~/.cache/agents.net
           key: microvm-assets-6.18.41-fc-v1.16.1
 
-      - name: Run MicroVM KVM E2E suite
+      - name: Run MicroVM KVM E2E suite (Go kube-tun2connect)
         run: ./test/microvm/run.sh
+
+      - name: Run Firecracker AF_VSOCK E2E (Rust kube-tun2connect-rs)
+        run: TUN2CONNECT_IMPL=rust ./test/microvm/run.sh -run TestMicroVMFirecrackerVsock

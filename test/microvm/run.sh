@@ -23,7 +23,12 @@ FIRECRACKER_VERSION="v1.16.1"
 FIRECRACKER_SHA256="382a02a869e4d6d5cb14c40577f9545e8458021ea8b0b2d3fc10ec14d9c242e6"
 FIRECRACKER_BIN="${CACHE_DIR}/firecracker-${FIRECRACKER_VERSION}"
 
-ROOTFS="${CACHE_DIR}/microvm-rootfs.ext4"
+TUN2CONNECT_IMPL="${TUN2CONNECT_IMPL:-go}"
+if [ "${TUN2CONNECT_IMPL}" = "go" ]; then
+  ROOTFS="${CACHE_DIR}/microvm-rootfs.ext4"
+else
+  ROOTFS="${CACHE_DIR}/microvm-rootfs-${TUN2CONNECT_IMPL}.ext4"
+fi
 
 fail() { echo "FAIL: $*" >&2; exit 1; }
 
@@ -56,17 +61,21 @@ if [ ! -x "${FIRECRACKER_BIN}" ]; then
 fi
 "${FIRECRACKER_BIN}" --version | head -n 1
 
-echo "=== 3. Ensure guest ext4 rootfs (${ROOTFS}) ==="
+echo "=== 3. Ensure guest ext4 rootfs (${ROOTFS}, impl=${TUN2CONNECT_IMPL}) ==="
+WATCH_DIRS=("${REPO_ROOT}/cmd/kube-tun2connect" "${REPO_ROOT}/pkg/tun2connect")
+if [ "${TUN2CONNECT_IMPL}" = "rust" ]; then
+  WATCH_DIRS=("${REPO_ROOT}/cmd/kube-tun2connect-rs/src" "${REPO_ROOT}/cmd/kube-tun2connect-rs/Cargo.toml")
+fi
 if [ ! -f "${ROOTFS}" ] || [ "${REBUILD_ROOTFS:-0}" = "1" ] || \
-   [ -n "$(find "${REPO_ROOT}/cmd/kube-tun2connect" "${REPO_ROOT}/pkg/tun2connect" \
+   [ -n "$(find "${WATCH_DIRS[@]}" \
      "${SCRIPT_DIR}/init.sh" "${SCRIPT_DIR}/guest-test.py" "${SCRIPT_DIR}/build-rootfs.sh" \
      -newer "${ROOTFS}" -print -quit)" ]; then
-  "${SCRIPT_DIR}/build-rootfs.sh" "${ROOTFS}"
+  TUN2CONNECT_IMPL="${TUN2CONNECT_IMPL}" "${SCRIPT_DIR}/build-rootfs.sh" "${ROOTFS}"
 fi
 
-echo "=== 4. Run KVM microVM E2E tests (QEMU L2 tapFD + Firecracker AF_VSOCK) ==="
+echo "=== 4. Run KVM microVM E2E tests (QEMU L2 tapFD + Firecracker AF_VSOCK, impl=${TUN2CONNECT_IMPL}) ==="
 cd "${REPO_ROOT}"
 MICROVM_KERNEL="${KERNEL}" \
 MICROVM_ROOTFS="${ROOTFS}" \
 FIRECRACKER_BIN="${FIRECRACKER_BIN}" \
-  go test -tags=microvm_e2e -v -count=1 -timeout=180s ./test/microvm
+  go test -tags=microvm_e2e -v -count=1 -timeout=180s ./test/microvm "$@"

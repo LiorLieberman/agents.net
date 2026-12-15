@@ -10,13 +10,16 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 OUT="${1:?usage: build-rootfs.sh <output-ext4-path>}"
 ROOTFS_MB="${ROOTFS_MB:-128}"
-IMAGE="agentsnet-microvm-rootfs:e2e"
+TUN2CONNECT_IMPL="${TUN2CONNECT_IMPL:-go}"
+IMAGE="agentsnet-microvm-rootfs:e2e-${TUN2CONNECT_IMPL}"
 
 mkdir -p "$(dirname "${OUT}")"
 WORK="$(mktemp -d)"
 trap 'rm -rf "${WORK}"' EXIT
 
-cat > "${WORK}/Dockerfile" <<'EOF'
+case "${TUN2CONNECT_IMPL}" in
+  go)
+    cat > "${WORK}/Dockerfile" <<'EOF'
 FROM golang:1.26.5 AS builder
 WORKDIR /src
 COPY go.mod go.sum ./
@@ -34,8 +37,31 @@ RUN rm -f /sbin/init
 COPY --chmod=755 test/microvm/init.sh /sbin/init
 COPY --chmod=755 test/microvm/guest-test.py /usr/local/bin/guest-test.py
 EOF
+    echo "=== Building microVM guest rootfs image (Go 1.26.5 + Alpine 3.20) ==="
+    ;;
+  rust)
+    cat > "${WORK}/Dockerfile" <<'EOF'
+FROM rust:1.85-alpine AS builder
+WORKDIR /src
+COPY cmd/kube-tun2connect-rs/Cargo.toml ./
+COPY cmd/kube-tun2connect-rs/src/ ./src/
+RUN RUSTFLAGS="-C target-feature=+crt-static" cargo build --release && \
+    cp target/release/kube-tun2connect-rs /kube-tun2connect
 
-echo "=== Building microVM guest rootfs image (Go 1.26.5 + Alpine 3.20) ==="
+FROM alpine:3.20
+RUN apk add --no-cache python3 iproute2 ca-certificates && mkdir -p /run /tmp /mnt/config
+COPY --from=builder /kube-tun2connect /usr/local/bin/kube-tun2connect
+RUN rm -f /sbin/init
+COPY --chmod=755 test/microvm/init.sh /sbin/init
+COPY --chmod=755 test/microvm/guest-test.py /usr/local/bin/guest-test.py
+EOF
+    echo "=== Building microVM guest rootfs image (Rust 1.85 Alpine musl + Alpine 3.20) ==="
+    ;;
+  *)
+    echo "FAIL: unsupported TUN2CONNECT_IMPL=${TUN2CONNECT_IMPL} (want go or rust)" >&2
+    exit 1
+    ;;
+esac
 docker build --load -q -t "${IMAGE}" -f "${WORK}/Dockerfile" "${REPO_ROOT}" >/dev/null
 CONTAINER="$(docker create "${IMAGE}")"
 docker export "${CONTAINER}" > "${WORK}/rootfs.tar"
