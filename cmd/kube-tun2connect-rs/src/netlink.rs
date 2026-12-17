@@ -39,6 +39,8 @@ pub const IFF_LOOPBACK: u32 = 0x8;
 
 const IFLA_IFNAME: u16 = 3;
 const IFLA_MTU: u16 = 4;
+const IFLA_TXQLEN: u16 = 13;
+const DEFAULT_TUN_TXQLEN: u32 = 4096;
 
 const IFA_ADDRESS: u16 = 1;
 const IFA_LOCAL: u16 = 2;
@@ -209,14 +211,29 @@ impl NetlinkClient {
 
     pub fn set_link_mtu(&mut self, ifindex: i32, mtu: u32) -> io::Result<()> {
         let seq = self.next_seq();
-        let msg = build_newlink(seq, ifindex, false, Some(mtu));
+        let msg = build_newlink(seq, ifindex, false, Some(mtu), None);
         self.send_and_ack(&msg, seq, false)
     }
 
     pub fn bring_link_up(&mut self, ifindex: i32, mtu: Option<u32>) -> io::Result<()> {
         let seq = self.next_seq();
-        let msg = build_newlink(seq, ifindex, true, mtu);
+        let msg = build_newlink(seq, ifindex, true, mtu, None);
         self.send_and_ack(&msg, seq, false)
+    }
+
+    pub fn bring_link_up_with_txqlen(
+        &mut self,
+        ifindex: i32,
+        mtu: Option<u32>,
+        txqlen: u32,
+    ) -> io::Result<()> {
+        let seq = self.next_seq();
+        let msg = build_newlink(seq, ifindex, true, mtu, Some(txqlen));
+        if self.send_and_ack(&msg, seq, false).is_ok() {
+            return Ok(());
+        }
+        // Fallback when running under a netstack (e.g. gVisor) that rejects IFLA_TXQLEN.
+        self.bring_link_up(ifindex, mtu)
     }
 
     pub fn add_ipv4_addr(&mut self, ifindex: i32, ip: Ipv4Addr, prefix: u8) -> io::Result<()> {
@@ -260,7 +277,7 @@ impl NetlinkClient {
     ) -> io::Result<()> {
         self.bring_loopback_up()?;
         let idx = self.find_link_index(tun_name)?;
-        self.bring_link_up(idx, Some(mtu))?;
+        self.bring_link_up_with_txqlen(idx, Some(mtu), DEFAULT_TUN_TXQLEN)?;
         self.add_ipv4_addr(idx, ipv4, prefix4)?;
         self.add_default_route_v4(idx)?;
         if let Some((v6, prefix6)) = ipv6 {
@@ -280,7 +297,13 @@ fn build_getlink_dump(seq: u32) -> Vec<u8> {
 }
 
 // gVisor Sentry rejects RTM_NEWLINK on an existing tun0 if NLM_F_EXCL or NLM_F_REPLACE is set.
-fn build_newlink(seq: u32, ifindex: i32, bring_up: bool, mtu: Option<u32>) -> Vec<u8> {
+fn build_newlink(
+    seq: u32,
+    ifindex: i32,
+    bring_up: bool,
+    mtu: Option<u32>,
+    txqlen: Option<u32>,
+) -> Vec<u8> {
     let mut b = NlMsgBuilder::new(RTM_NEWLINK, NLM_F_REQUEST | NLM_F_ACK, seq);
     let mut info = [0u8; IFINFO_MSG_LEN];
     info[4..8].copy_from_slice(&ifindex.to_ne_bytes());
@@ -291,6 +314,9 @@ fn build_newlink(seq: u32, ifindex: i32, bring_up: bool, mtu: Option<u32>) -> Ve
     b.push_bytes(&info);
     if let Some(m) = mtu {
         b.push_u32_attr(IFLA_MTU, m);
+    }
+    if let Some(q) = txqlen {
+        b.push_u32_attr(IFLA_TXQLEN, q);
     }
     b.finish()
 }

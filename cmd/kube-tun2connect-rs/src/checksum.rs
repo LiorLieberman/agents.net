@@ -37,12 +37,74 @@ pub fn partial_sum(data: &[u8]) -> u64 {
 }
 
 #[inline]
-pub fn finalize(mut sum: u64) -> u16 {
+pub fn fold_u16(mut sum: u64) -> u16 {
     sum = (sum >> 32) + (sum & 0xFFFF_FFFF);
     sum = (sum >> 32) + (sum & 0xFFFF_FFFF);
     sum = (sum >> 16) + (sum & 0xFFFF);
     sum = (sum >> 16) + (sum & 0xFFFF);
-    !(sum as u16)
+    sum as u16
+}
+
+#[inline]
+pub fn finalize(sum: u64) -> u16 {
+    !fold_u16(sum)
+}
+
+#[inline]
+pub fn partial_sum_two(first: &[u8], second: &[u8]) -> u64 {
+    if second.is_empty() {
+        return partial_sum(first);
+    }
+    if first.len() & 1 == 0 {
+        return partial_sum(first) + partial_sum(second);
+    }
+    // Bridge the odd trailing byte of `first` with the leading byte of `second`.
+    let last = first.len() - 1;
+    let bridge = u16::from_be_bytes([first[last], second[0]]) as u64;
+    partial_sum(&first[..last]) + bridge + partial_sum(&second[1..])
+}
+
+// Uncomplemented pseudo-header checksum required by VIRTIO_NET_HDR_F_NEEDS_CSUM.
+#[inline]
+pub fn pseudo_header_checksum_v4(src: [u8; 4], dst: [u8; 4], proto: u8, len: u16) -> u16 {
+    fold_u16(ipv4_pseudo_sum(src, dst, proto, len))
+}
+
+#[inline]
+pub fn pseudo_header_checksum_v6(src: [u8; 16], dst: [u8; 16], next_header: u8, len: u32) -> u16 {
+    fold_u16(ipv6_pseudo_sum(src, dst, next_header, len))
+}
+
+#[inline]
+pub fn transport_checksum_v4_two(
+    src: [u8; 4],
+    dst: [u8; 4],
+    proto: u8,
+    header: &[u8],
+    part_a: &[u8],
+    part_b: &[u8],
+) -> u16 {
+    let total_len = (header.len() + part_a.len() + part_b.len()) as u16;
+    let sum = ipv4_pseudo_sum(src, dst, proto, total_len)
+        + partial_sum(header)
+        + partial_sum_two(part_a, part_b);
+    finalize(sum)
+}
+
+#[inline]
+pub fn transport_checksum_v6_two(
+    src: [u8; 16],
+    dst: [u8; 16],
+    next_header: u8,
+    header: &[u8],
+    part_a: &[u8],
+    part_b: &[u8],
+) -> u16 {
+    let total_len = (header.len() + part_a.len() + part_b.len()) as u32;
+    let sum = ipv6_pseudo_sum(src, dst, next_header, total_len)
+        + partial_sum(header)
+        + partial_sum_two(part_a, part_b);
+    finalize(sum)
 }
 
 #[inline]
@@ -171,6 +233,16 @@ mod tests {
                 reference_checksum(&data),
                 "mismatch at len={len}"
             );
+        }
+    }
+
+    #[test]
+    fn partial_sum_two_matches_contiguous_for_odd_splits() {
+        let data: Vec<u8> = (0..1537).map(|i| ((i * 53 + 11) & 0xFF) as u8).collect();
+        let expected = finalize(partial_sum(&data));
+        for split in [0, 1, 2, 3, 7, 8, 9, 1459, 1460, 1536, 1537] {
+            let got = finalize(partial_sum_two(&data[..split], &data[split..]));
+            assert_eq!(got, expected, "split={split}");
         }
     }
 

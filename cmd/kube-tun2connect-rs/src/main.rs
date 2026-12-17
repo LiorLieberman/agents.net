@@ -17,6 +17,7 @@ mod checksum;
 mod dataplane;
 mod dns;
 mod h2;
+mod h2_bridge;
 mod ingress;
 mod netlink;
 mod packet;
@@ -28,22 +29,22 @@ use std::ffi::c_int;
 use std::os::unix::process::CommandExt;
 use std::process::{self, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 
-use crate::dataplane::{run_dataplane, DataplaneConfig};
+use crate::dataplane::{run_dataplane_multi, DataplaneConfig};
 use crate::dns::{
-    DEFAULT_DNS_TTL_SECS, DEFAULT_GUEST_ADDR4, DEFAULT_GUEST_ADDR6, DEFAULT_POOL4_PREFIX_LEN,
-    DEFAULT_POOL6_PREFIX_LEN, DEFAULT_RESOLVER_ADDR,
+    VirtualDns, DEFAULT_DNS_TTL_SECS, DEFAULT_GUEST_ADDR4, DEFAULT_GUEST_ADDR6,
+    DEFAULT_POOL4_PREFIX_LEN, DEFAULT_POOL6_PREFIX_LEN, DEFAULT_RESOLVER_ADDR,
 };
 use crate::ingress::{bind_ingress_listener, run_ingress_loop, IngressConfig, PortSet};
 use crate::netlink::{NetlinkClient, IFF_LOOPBACK};
 use crate::sys::{
     create_epoll, create_pipe, drop_net_admin, epoll_add, epoll_wait, ignore_sigpipe,
     install_signal_handler, is_would_block, kill_process_group, parse_boundary_endpoint,
-    parse_ingress_listen, read_fd, set_child_pgid, wait_status_exit_code, waitpid_nohang,
-    write_signal_byte, BoundaryEndpoint, EpollEvent, IngressListenEndpoint, EPOLLIN, SIGCHLD,
-    SIGINT, SIGQUIT, SIGTERM,
+    parse_ingress_listen, read_fd, set_child_pgid, soft_nofile_limit, wait_status_exit_code,
+    waitpid_nohang, write_signal_byte, BoundaryEndpoint, EpollEvent, IngressListenEndpoint,
+    EPOLLIN, SIGCHLD, SIGINT, SIGQUIT, SIGTERM,
 };
 use crate::tun::TunDevice;
 
@@ -125,20 +126,34 @@ fn main() {
     }
 }
 
+fn default_tun_queues(use_h2: bool) -> usize {
+    let cpus = thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    if cpus <= 1 {
+        return 1;
+    }
+    let fd_cap = (soft_nofile_limit() / 16).clamp(1, 256);
+    let target = if use_h2 { 128 } else { 256 };
+    target.min(fd_cap)
+}
+
 fn run_daemon(cfg: DaemonArgs) -> Result<(), String> {
     let boundary = parse_boundary_endpoint(&cfg.proxy)?;
-    let tun = TunDevice::open(&cfg.device).map_err(|e| {
+    let want_queues = default_tun_queues(cfg.h2);
+    let tun_queues = TunDevice::open_queues(&cfg.device, want_queues, true).map_err(|e| {
         format!(
             "open /dev/net/tun ({}): {e} (need root or CAP_NET_ADMIN)",
             cfg.device
         )
     })?;
+    let tun_name = tun_queues[0].name().to_string();
     let mut nl = NetlinkClient::open().map_err(|e| format!("netlink open: {e}"))?;
     let ifindex = nl
-        .find_link_index(tun.name())
-        .map_err(|e| format!("find link {}: {e}", tun.name()))?;
+        .find_link_index(&tun_name)
+        .map_err(|e| format!("find link {tun_name}: {e}"))?;
     nl.set_link_mtu(ifindex, cfg.mtu as u32)
-        .map_err(|e| format!("set {} mtu {}: {e}", tun.name(), cfg.mtu))?;
+        .map_err(|e| format!("set {tun_name} mtu {}: {e}", cfg.mtu))?;
 
     let (sig_rd, sig_wr) = create_pipe().map_err(|e| format!("signal pipe: {e}"))?;
     SIGNAL_PIPE_WR.store(sig_wr.raw(), Ordering::Release);
@@ -146,25 +161,25 @@ fn run_daemon(cfg: DaemonArgs) -> Result<(), String> {
     install_signal_handler(SIGTERM, signal_handler);
 
     let stop = Arc::new(AtomicBool::new(false));
-    let dp_stop = Arc::clone(&stop);
+    let dns = Arc::new(Mutex::new(VirtualDns::new(cfg.dns_ttl_secs)));
     let dp_cfg = DataplaneConfig {
         mtu: cfg.mtu,
         boundary,
         enable_udp: cfg.udp,
         use_h2: cfg.h2,
         use_doh: cfg.doh,
-        dns_ttl_secs: cfg.dns_ttl_secs,
         allow_literal_ips: cfg.allow_literal_ips,
         authority: "boundary".to_string(),
     };
 
     eprintln!(
-        "engine up: device={} proxy={} udp={} h2={} doh={}",
-        tun.name(),
+        "engine up: device={tun_name} proxy={} udp={} h2={} doh={} vnet={} queues={}",
         cfg.proxy,
         cfg.udp,
         cfg.h2,
-        cfg.doh
+        cfg.doh,
+        tun_queues[0].vnet_hdr(),
+        tun_queues.len(),
     );
     println!(
         "route the synthetic pools through the device:\n\n\
@@ -174,12 +189,13 @@ fn run_daemon(cfg: DaemonArgs) -> Result<(), String> {
          \x20 sudo ip -6 route add 100::/64 dev {0}\n\n\
          then point DNS at the virtual resolver:\n\n\
          \x20 echo \"nameserver {1}\" | sudo tee /etc/resolv.conf\n",
-        tun.name(),
-        DEFAULT_RESOLVER_ADDR
+        tun_name, DEFAULT_RESOLVER_ADDR
     );
 
+    let dp_stop = Arc::clone(&stop);
+    let dp_dns = Arc::clone(&dns);
     let dp_handle = thread::spawn(move || {
-        if let Err(e) = run_dataplane(tun, dp_cfg, dp_stop) {
+        if let Err(e) = run_dataplane_multi(tun_queues, dp_dns, dp_cfg, dp_stop) {
             eprintln!("dataplane exited with error: {e}");
         }
     });
@@ -246,13 +262,14 @@ fn run_launcher(cfg: RunArgs) -> Result<(), String> {
         None => None,
     };
 
-    let tun = TunDevice::open(&cfg.device).map_err(|e| {
+    let want_queues = default_tun_queues(cfg.h2);
+    let tun_queues = TunDevice::open_queues(&cfg.device, want_queues, true).map_err(|e| {
         format!(
             "open /dev/net/tun ({}): {e} (need root or CAP_NET_ADMIN)",
             cfg.device
         )
     })?;
-    let tun_name = tun.name().to_string();
+    let tun_name = tun_queues[0].name().to_string();
     nl.configure_tun(
         &tun_name,
         cfg.mtu as u32,
@@ -282,19 +299,20 @@ fn run_launcher(cfg: RunArgs) -> Result<(), String> {
     }
 
     let stop = Arc::new(AtomicBool::new(false));
-    let dp_stop = Arc::clone(&stop);
+    let dns = Arc::new(Mutex::new(VirtualDns::new(cfg.dns_ttl_secs)));
     let dp_cfg = DataplaneConfig {
         mtu: cfg.mtu,
         boundary,
         enable_udp: cfg.udp,
         use_h2: cfg.h2,
         use_doh: cfg.doh,
-        dns_ttl_secs: cfg.dns_ttl_secs,
         allow_literal_ips: cfg.allow_literal_ips,
         authority: "boundary".to_string(),
     };
+    let dp_stop = Arc::clone(&stop);
+    let dp_dns = Arc::clone(&dns);
     let dp_handle = thread::spawn(move || {
-        if let Err(e) = run_dataplane(tun, dp_cfg, dp_stop) {
+        if let Err(e) = run_dataplane_multi(tun_queues, dp_dns, dp_cfg, dp_stop) {
             eprintln!("dataplane exited with error: {e}");
         }
     });

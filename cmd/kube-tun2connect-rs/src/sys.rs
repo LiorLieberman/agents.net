@@ -14,7 +14,7 @@
 
 use std::ffi::{c_char, c_int, c_long, c_short, c_uint, c_ulong, c_void, CString};
 use std::io;
-use std::mem::{size_of, zeroed};
+use std::mem::{size_of, zeroed, MaybeUninit};
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::os::fd::RawFd;
 use std::ptr;
@@ -64,6 +64,10 @@ pub const EPOLL_CTL_ADD: c_int = 1;
 pub const EPOLL_CTL_DEL: c_int = 2;
 pub const EPOLL_CTL_MOD: c_int = 3;
 
+pub const EFD_NONBLOCK: c_int = 0o4000;
+pub const EFD_CLOEXEC: c_int = 0o2000000;
+pub const RLIMIT_NOFILE: c_int = 7;
+
 pub const EPOLLIN: u32 = 0x001;
 pub const EPOLLOUT: u32 = 0x004;
 pub const EPOLLERR: u32 = 0x008;
@@ -71,8 +75,17 @@ pub const EPOLLHUP: u32 = 0x010;
 pub const EPOLLRDHUP: u32 = 0x2000;
 
 pub const TUNSETIFF: u32 = 0x4004_54ca;
+pub const TUNGETFEATURES: u32 = 0x8004_54cf;
+pub const TUNSETOFFLOAD: u32 = 0x4004_54d0;
+pub const TUNSETVNETHDRSZ: u32 = 0x4004_54d8;
 pub const IFF_TUN: c_short = 0x0001;
+pub const IFF_MULTI_QUEUE: c_short = 0x0100;
 pub const IFF_NO_PI: c_short = 0x1000;
+pub const IFF_VNET_HDR: c_short = 0x4000;
+
+pub const TUN_F_CSUM: c_ulong = 0x01;
+pub const TUN_F_TSO4: c_ulong = 0x02;
+pub const TUN_F_TSO6: c_ulong = 0x04;
 
 pub const PR_CAPBSET_READ: c_int = 23;
 pub const PR_CAPBSET_DROP: c_int = 24;
@@ -200,6 +213,13 @@ pub struct IoVec {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
+pub struct IoVecMut {
+    pub iov_base: *mut c_void,
+    pub iov_len: usize,
+}
+
+#[repr(C)]
 #[derive(Clone, Copy, Default)]
 struct CapUserHeader {
     version: u32,
@@ -218,6 +238,7 @@ extern "C" {
     fn openat(dirfd: c_int, pathname: *const c_char, flags: c_int, mode: c_uint) -> c_int;
     fn close(fd: c_int) -> c_int;
     fn read(fd: c_int, buf: *mut c_void, count: usize) -> isize;
+    fn readv(fd: c_int, iov: *const IoVecMut, iovcnt: c_int) -> isize;
     fn write(fd: c_int, buf: *const c_void, count: usize) -> isize;
     fn writev(fd: c_int, iov: *const IoVec, iovcnt: c_int) -> isize;
     fn ioctl(fd: c_int, request: IoctlReq, ...) -> c_int;
@@ -261,6 +282,14 @@ extern "C" {
     fn waitpid(pid: c_int, status: *mut c_int, options: c_int) -> c_int;
     fn setpgid(pid: c_int, pgid: c_int) -> c_int;
     fn pipe2(fds: *mut c_int, flags: c_int) -> c_int;
+    fn eventfd(initval: c_uint, flags: c_int) -> c_int;
+    fn getrlimit(resource: c_int, rlim: *mut Rlimit) -> c_int;
+}
+
+#[repr(C)]
+struct Rlimit {
+    rlim_cur: u64,
+    rlim_max: u64,
 }
 
 pub struct OwnedFd {
@@ -364,6 +393,39 @@ pub fn create_pipe() -> io::Result<(OwnedFd, OwnedFd)> {
     Ok((OwnedFd::from_raw(fds[0]), OwnedFd::from_raw(fds[1])))
 }
 
+pub fn create_eventfd() -> io::Result<OwnedFd> {
+    let fd = unsafe { eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(OwnedFd::from_raw(fd))
+}
+
+#[inline]
+pub fn signal_eventfd(fd: RawFd) {
+    let val: u64 = 1;
+    let _ = unsafe { write(fd, (&val as *const u64).cast(), size_of::<u64>()) };
+}
+
+#[inline]
+pub fn drain_eventfd(fd: RawFd) {
+    let mut val: u64 = 0;
+    let _ = unsafe { read(fd, (&mut val as *mut u64).cast(), size_of::<u64>()) };
+}
+
+pub fn soft_nofile_limit() -> usize {
+    let mut rl = Rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    let rc = unsafe { getrlimit(RLIMIT_NOFILE, &mut rl) };
+    if rc == 0 && rl.rlim_cur > 0 {
+        rl.rlim_cur.min(usize::MAX as u64) as usize
+    } else {
+        1024
+    }
+}
+
 pub fn open_file(path: &str, flags: c_int) -> io::Result<OwnedFd> {
     let cpath = CString::new(path)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains NUL"))?;
@@ -438,8 +500,160 @@ pub fn writev_two(fd: RawFd, first: &[u8], second: &[u8]) -> io::Result<usize> {
     }
 }
 
+pub fn writev_three(fd: RawFd, first: &[u8], second: &[u8], third: &[u8]) -> io::Result<usize> {
+    let mut iov = [IoVec {
+        iov_base: ptr::null(),
+        iov_len: 0,
+    }; 3];
+    let mut cnt = 0usize;
+    for s in [first, second, third] {
+        if !s.is_empty() {
+            iov[cnt] = IoVec {
+                iov_base: s.as_ptr().cast(),
+                iov_len: s.len(),
+            };
+            cnt += 1;
+        }
+    }
+    if cnt == 0 {
+        return Ok(0);
+    }
+    if cnt == 1 {
+        let slice =
+            unsafe { std::slice::from_raw_parts(iov[0].iov_base.cast::<u8>(), iov[0].iov_len) };
+        return write_fd(fd, slice);
+    }
+    loop {
+        let n = unsafe { writev(fd, iov.as_ptr(), cnt as c_int) };
+        if n >= 0 {
+            return Ok(n as usize);
+        }
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(EINTR) {
+            continue;
+        }
+        return Err(err);
+    }
+}
+
+pub const MAX_WRITEV_IOVS: usize = 64;
+
+pub fn writev_slices(fd: RawFd, slices: &[&[u8]]) -> io::Result<usize> {
+    let mut iov = [IoVec {
+        iov_base: ptr::null(),
+        iov_len: 0,
+    }; MAX_WRITEV_IOVS];
+    let mut cnt = 0usize;
+    for s in slices {
+        if !s.is_empty() {
+            if cnt >= MAX_WRITEV_IOVS {
+                break;
+            }
+            iov[cnt] = IoVec {
+                iov_base: s.as_ptr().cast(),
+                iov_len: s.len(),
+            };
+            cnt += 1;
+        }
+    }
+    if cnt == 0 {
+        return Ok(0);
+    }
+    if cnt == 1 {
+        let slice =
+            unsafe { std::slice::from_raw_parts(iov[0].iov_base.cast::<u8>(), iov[0].iov_len) };
+        return write_fd(fd, slice);
+    }
+    loop {
+        let n = unsafe { writev(fd, iov.as_ptr(), cnt as c_int) };
+        if n >= 0 {
+            return Ok(n as usize);
+        }
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(EINTR) {
+            continue;
+        }
+        return Err(err);
+    }
+}
+
+pub fn readv_two_uninit(
+    fd: RawFd,
+    first: &mut [MaybeUninit<u8>],
+    second: &mut [MaybeUninit<u8>],
+) -> io::Result<usize> {
+    if first.is_empty() && second.is_empty() {
+        return Ok(0);
+    }
+    if second.is_empty() {
+        loop {
+            let n = unsafe { read(fd, first.as_mut_ptr().cast(), first.len()) };
+            if n >= 0 {
+                return Ok(n as usize);
+            }
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() == Some(EINTR) {
+                continue;
+            }
+            return Err(err);
+        }
+    }
+    let iov = [
+        IoVecMut {
+            iov_base: first.as_mut_ptr().cast(),
+            iov_len: first.len(),
+        },
+        IoVecMut {
+            iov_base: second.as_mut_ptr().cast(),
+            iov_len: second.len(),
+        },
+    ];
+    loop {
+        let n = unsafe { readv(fd, iov.as_ptr(), 2) };
+        if n >= 0 {
+            return Ok(n as usize);
+        }
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(EINTR) {
+            continue;
+        }
+        return Err(err);
+    }
+}
+
 pub fn ioctl_ifreq(fd: RawFd, req: u32, ifreq: &mut IfReq) -> io::Result<()> {
     let rc = unsafe { ioctl(fd, req as IoctlReq, (ifreq as *mut IfReq).cast::<c_void>()) };
+    if rc < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+pub fn ioctl_int(fd: RawFd, req: u32, val: c_int) -> io::Result<()> {
+    let rc = unsafe { ioctl(fd, req as IoctlReq, (&val as *const c_int).cast::<c_void>()) };
+    if rc < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+pub fn ioctl_get_uint(fd: RawFd, req: u32) -> io::Result<c_uint> {
+    let mut val: c_uint = 0;
+    let rc = unsafe {
+        ioctl(
+            fd,
+            req as IoctlReq,
+            (&mut val as *mut c_uint).cast::<c_void>(),
+        )
+    };
+    if rc < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(val)
+}
+
+pub fn ioctl_ulong_val(fd: RawFd, req: u32, val: c_ulong) -> io::Result<()> {
+    let rc = unsafe { ioctl(fd, req as IoctlReq, val) };
     if rc < 0 {
         return Err(io::Error::last_os_error());
     }
@@ -577,20 +791,24 @@ fn unix_sockaddr(path: &str) -> io::Result<(SockAddrUn, u32)> {
     Ok((addr, len))
 }
 
-pub const DEFAULT_STREAM_BUF_BYTES: c_int = 2 * 1024 * 1024;
-const FALLBACK_STREAM_BUF_BYTES: c_int = 1024 * 1024;
+pub const DEFAULT_STREAM_BUF_BYTES: c_int = 4 * 1024 * 1024;
+const STREAM_BUF_FALLBACKS: [c_int; 2] = [2 * 1024 * 1024, 1024 * 1024];
 const VSOCK_BUF_TIERS: [u64; 3] = [2 * 1024 * 1024, 1024 * 1024, 512 * 1024];
 
 pub fn tune_stream_buffers(fd: RawFd, bytes: c_int) {
-    if set_sockopt_int(fd, SOL_SOCKET, SO_RCVBUF, bytes).is_err()
-        && bytes > FALLBACK_STREAM_BUF_BYTES
-    {
-        let _ = set_sockopt_int(fd, SOL_SOCKET, SO_RCVBUF, FALLBACK_STREAM_BUF_BYTES);
+    if set_sockopt_int(fd, SOL_SOCKET, SO_RCVBUF, bytes).is_err() {
+        for &fb in &STREAM_BUF_FALLBACKS {
+            if fb < bytes && set_sockopt_int(fd, SOL_SOCKET, SO_RCVBUF, fb).is_ok() {
+                break;
+            }
+        }
     }
-    if set_sockopt_int(fd, SOL_SOCKET, SO_SNDBUF, bytes).is_err()
-        && bytes > FALLBACK_STREAM_BUF_BYTES
-    {
-        let _ = set_sockopt_int(fd, SOL_SOCKET, SO_SNDBUF, FALLBACK_STREAM_BUF_BYTES);
+    if set_sockopt_int(fd, SOL_SOCKET, SO_SNDBUF, bytes).is_err() {
+        for &fb in &STREAM_BUF_FALLBACKS {
+            if fb < bytes && set_sockopt_int(fd, SOL_SOCKET, SO_SNDBUF, fb).is_ok() {
+                break;
+            }
+        }
     }
 }
 
@@ -854,6 +1072,15 @@ pub fn random_u32() -> u32 {
         u32::from_ne_bytes(bytes)
     } else {
         0x9e37_79b9
+    }
+}
+
+pub fn random_u64() -> u64 {
+    let mut bytes = [0u8; 8];
+    if fill_random(&mut bytes).is_ok() {
+        u64::from_ne_bytes(bytes)
+    } else {
+        0x9e37_79b9_7f4a_7c15
     }
 }
 

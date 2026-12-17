@@ -18,18 +18,34 @@ const CAPSULE_TYPE_DATAGRAM: u64 = 0x00;
 const MAX_CAPSULE_PAYLOAD: usize = 1 << 16;
 const MAX_SKIPPED_CAPSULES: usize = 1024;
 
-pub fn append_varint(out: &mut Vec<u8>, v: u64) {
+#[inline]
+fn write_varint(out: &mut [u8], v: u64) -> usize {
     if v < (1 << 6) {
-        out.push(v as u8);
+        out[0] = v as u8;
+        1
     } else if v < (1 << 14) {
-        out.extend_from_slice(&((v as u16) | 0x4000).to_be_bytes());
+        let b = ((v as u16) | 0x4000).to_be_bytes();
+        out[..2].copy_from_slice(&b);
+        2
     } else if v < (1 << 30) {
-        out.extend_from_slice(&((v as u32) | 0x8000_0000).to_be_bytes());
+        let b = ((v as u32) | 0x8000_0000).to_be_bytes();
+        out[..4].copy_from_slice(&b);
+        4
     } else {
-        out.extend_from_slice(&(v | 0xc000_0000_0000_0000).to_be_bytes());
+        let b = (v | 0xc000_0000_0000_0000).to_be_bytes();
+        out[..8].copy_from_slice(&b);
+        8
     }
 }
 
+#[cfg(test)]
+pub fn append_varint(out: &mut Vec<u8>, v: u64) {
+    let mut tmp = [0u8; 8];
+    let n = write_varint(&mut tmp, v);
+    out.extend_from_slice(&tmp[..n]);
+}
+
+#[inline]
 fn decode_varint(buf: &[u8]) -> Option<(u64, usize)> {
     let b0 = *buf.first()?;
     let width = 1usize << (b0 >> 6);
@@ -43,13 +59,26 @@ fn decode_varint(buf: &[u8]) -> Option<(u64, usize)> {
     Some((v, width))
 }
 
-pub fn encode_datagram_capsule(payload: &[u8], out: &mut Vec<u8>) -> Result<(), &'static str> {
-    if payload.len() + 1 > MAX_CAPSULE_PAYLOAD {
+/// Encodes the DATAGRAM capsule prefix (type=0, length=payload_len+1, context_id=0) into a stack buffer.
+#[inline]
+pub fn encode_datagram_capsule_header(
+    payload_len: usize,
+    out: &mut [u8; 16],
+) -> Result<usize, &'static str> {
+    if payload_len + 1 > MAX_CAPSULE_PAYLOAD {
         return Err("datagram exceeds maximum capsule payload");
     }
-    append_varint(out, CAPSULE_TYPE_DATAGRAM);
-    append_varint(out, (payload.len() + 1) as u64); // +1 for context ID 0
-    append_varint(out, 0);
+    let mut off = 0;
+    off += write_varint(&mut out[off..], CAPSULE_TYPE_DATAGRAM);
+    off += write_varint(&mut out[off..], (payload_len + 1) as u64);
+    off += write_varint(&mut out[off..], 0);
+    Ok(off)
+}
+
+pub fn encode_datagram_capsule(payload: &[u8], out: &mut Vec<u8>) -> Result<(), &'static str> {
+    let mut hdr = [0u8; 16];
+    let n = encode_datagram_capsule_header(payload.len(), &mut hdr)?;
+    out.extend_from_slice(&hdr[..n]);
     out.extend_from_slice(payload);
     Ok(())
 }
@@ -57,20 +86,32 @@ pub fn encode_datagram_capsule(payload: &[u8], out: &mut Vec<u8>) -> Result<(), 
 #[derive(Default)]
 pub struct CapsuleDecoder {
     buf: Vec<u8>,
+    head: usize,
     skipped: usize,
 }
 
 impl CapsuleDecoder {
     pub fn push(&mut self, bytes: &[u8]) {
+        if self.head == self.buf.len() {
+            self.buf.clear();
+            self.head = 0;
+        } else if self.head >= 4096 && self.head * 2 >= self.buf.len() {
+            let rem = self.buf.len() - self.head;
+            self.buf.copy_within(self.head.., 0);
+            self.buf.truncate(rem);
+            self.head = 0;
+        }
         self.buf.extend_from_slice(bytes);
     }
 
-    pub fn next_datagram(&mut self) -> Result<Option<Vec<u8>>, &'static str> {
+    /// Returns the next context-0 DATAGRAM payload slice without heap allocation.
+    pub fn next_datagram_slice(&mut self) -> Result<Option<&[u8]>, &'static str> {
         loop {
-            let Some((ctype, n1)) = decode_varint(&self.buf) else {
+            let slice = &self.buf[self.head..];
+            let Some((ctype, n1)) = decode_varint(slice) else {
                 return Ok(None);
             };
-            let Some((clen_u64, n2)) = decode_varint(&self.buf[n1..]) else {
+            let Some((clen_u64, n2)) = decode_varint(&slice[n1..]) else {
                 return Ok(None);
             };
             if clen_u64 > MAX_CAPSULE_PAYLOAD as u64 {
@@ -78,23 +119,26 @@ impl CapsuleDecoder {
             }
             let clen = clen_u64 as usize;
             let hdr_len = n1 + n2;
-            if self.buf.len() < hdr_len + clen {
+            if slice.len() < hdr_len + clen {
                 return Ok(None);
             }
+
+            let body_start = self.head + hdr_len;
+            let frame_end = body_start + clen;
 
             if ctype != CAPSULE_TYPE_DATAGRAM {
                 self.skipped += 1;
                 if self.skipped > MAX_SKIPPED_CAPSULES {
                     return Err("exceeded maximum consecutive skipped capsules");
                 }
-                self.buf.drain(..hdr_len + clen);
+                self.head = frame_end;
                 continue;
             }
 
             if clen == 0 {
                 return Err("empty DATAGRAM capsule");
             }
-            let body = &self.buf[hdr_len..hdr_len + clen];
+            let body = &self.buf[body_start..frame_end];
             let Some((ctx_id, n3)) = decode_varint(body) else {
                 return Err("malformed DATAGRAM capsule context ID");
             };
@@ -106,13 +150,12 @@ impl CapsuleDecoder {
                 if self.skipped > MAX_SKIPPED_CAPSULES {
                     return Err("exceeded maximum consecutive skipped capsules");
                 }
-                self.buf.drain(..hdr_len + clen);
+                self.head = frame_end;
                 continue;
             }
-            let payload = body[n3..].to_vec();
-            self.buf.drain(..hdr_len + clen);
+            self.head = frame_end;
             self.skipped = 0;
-            return Ok(Some(payload));
+            return Ok(Some(&self.buf[body_start + n3..frame_end]));
         }
     }
 }
@@ -168,10 +211,10 @@ mod tests {
             dec.push(chunk);
         }
         assert_eq!(
-            dec.next_datagram().unwrap().as_deref(),
+            dec.next_datagram_slice().unwrap(),
             Some(b"hello-udp".as_slice())
         );
-        assert_eq!(dec.next_datagram().unwrap(), None);
+        assert_eq!(dec.next_datagram_slice().unwrap(), None);
     }
 
     #[test]
